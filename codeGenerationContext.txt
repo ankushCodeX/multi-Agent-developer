@@ -1,0 +1,78 @@
+import sqlite3
+import os
+import pickle
+import base64
+from fastapi import FastAPI, Request, Response
+from fastapi.responses import HTMLResponse
+from pydantic import BaseModel
+
+app = FastAPI()
+
+# Database setup
+conn = sqlite3.connect(":memory:", check_same_thread=False)
+cursor = conn.cursor()
+cursor.execute("CREATE TABLE users (id INTEGER, username TEXT, password TEXT, bio TEXT)")
+cursor.execute("INSERT INTO users VALUES (1, 'admin', 'p4ssw0rd123', 'System Administrator')")
+
+class UserUpdate(BaseModel):
+    bio: str
+
+@app.get("/")
+async def root():
+    return {"message": "Vulnerable API is running"}
+
+# 1. SQL INJECTION (SQLi)
+# Vulnerability: User input is concatenated directly into the SQL query string.
+@app.get("/user/{username}")
+async def get_user(username: str):
+    query = f"SELECT username, bio FROM users WHERE username = '{username}'"
+    # TESTING: /user/admin' OR '1'='1
+    result = cursor.execute(query).fetchone()
+    return {"user": result}
+
+# 2. REFLECTED CROSS-SITE SCRIPTING (XSS)
+# Vulnerability: Unsanitized user input is returned directly in an HTML response.
+@app.get("/welcome", response_class=HTMLResponse)
+async def welcome_user(name: str):
+    # TESTING: /welcome?name=<script>alert('xss')</script>
+    return f"<html><body><h1>Welcome {name}</h1></body></html>"
+
+# 3. INSECURE DESERIALIZATION
+# Vulnerability: Using 'pickle.loads' on untrusted user-controlled data.
+@app.post("/profile/load")
+async def load_profile(data: str):
+    # EXPECTS: Base64 encoded pickle object
+    # TESTING: An attacker can craft a malicious pickle payload to execute OS commands.
+    decoded_data = base64.b64decode(data)
+    profile = pickle.loads(decoded_data) 
+    return {"status": "Profile loaded", "data": str(profile)}
+
+# 4. PATH TRAVERSAL / LOCAL FILE INCLUSION (LFI)
+# Vulnerability: Using user input to construct a file path without validation.
+@app.get("/logs")
+async def get_logs(file_name: str):
+    # TESTING: /logs?file_name=../../../../etc/passwd
+    log_path = os.path.join("logs", file_name)
+    with open(log_path, "r") as f:
+        content = f.read()
+    return {"file": file_name, "content": content}
+
+# 5. BROKEN OBJECT LEVEL AUTHORIZATION (BOLA / IDOR)
+# Vulnerability: The endpoint relies on a user-provided ID without verifying ownership.
+@app.get("/user/settings/{user_id}")
+async def get_user_settings(user_id: int):
+    # TESTING: A logged-in user could change the ID to view any other user's private data.
+    user = cursor.execute(f"SELECT * FROM users WHERE id = {user_id}").fetchone()
+    return {"settings": user}
+
+# 6. SENSITIVE DATA EXPOSURE
+# Vulnerability: Returning sensitive fields (like passwords) in API responses.
+@app.get("/debug/users")
+async def debug_users():
+    # TESTING: Exposes the entire user table including plaintext passwords.
+    all_users = cursor.execute("SELECT * FROM users").fetchall()
+    return {"debug_data": all_users}
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(app, host="0.0.0.0", port=8000)
